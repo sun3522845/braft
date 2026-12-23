@@ -685,6 +685,23 @@ int LocalSnapshotStorage::close(SnapshotWriter* writer_base,
     return ret != EIO ? 0 : -1;
 }
 
+void LocalSnapshotStorage::expire_snapshot_before_log_index(int64_t first_log_index) {
+    std::vector<int64_t> expired_indexes;
+    {
+        BAIDU_SCOPED_LOCK(_mutex);
+        // Keep the latest snapshot and any snapshot adjacent to the log.
+        while (_prev_snapshot_indexes.size() > 1 &&
+               _prev_snapshot_indexes.front() + 1 < first_log_index) {
+            expired_indexes.push_back(_prev_snapshot_indexes.front());
+            _prev_snapshot_indexes.pop_front();
+        }
+    }
+    // unref takes _mutex and may delete snapshot files.
+    for (int64_t index : expired_indexes) {
+        unref(index);
+    }
+}
+
 SnapshotReader* LocalSnapshotStorage::open() {
     int64_t last_snapshot_index = 0;
     {

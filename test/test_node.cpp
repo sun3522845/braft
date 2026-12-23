@@ -454,14 +454,19 @@ TEST_P(NodeTest, LeaderFailWithWitness) {
     }
     cond.wait();
 
+    // The non-witness follower may already be leader when stop() returns.
+    std::vector<braft::Node*> nodes;
+    cluster.followers(&nodes);
+    ASSERT_EQ(2u, nodes.size());
+    braft::Node* follower = nodes[0]->node_id().peer_id.is_witness() ? nodes[1] : nodes[0];
+    ASSERT_FALSE(follower->node_id().peer_id.is_witness());
+
     // stop leader
     butil::EndPoint old_leader = leader->node_id().peer_id.addr;
     LOG(WARNING) << "stop leader " << leader->node_id();
-    cluster.stop(leader->node_id().peer_id.addr);
+    ASSERT_EQ(0, cluster.stop(old_leader));
 
-    // apply something when follower
-    std::vector<braft::Node*> nodes;
-    cluster.followers(&nodes);
+    // Apply during the leadership change.
     cond.reset(10);
     for (int i = 0; i < 10; i++) {
         butil::IOBuf data;
@@ -471,8 +476,7 @@ TEST_P(NodeTest, LeaderFailWithWitness) {
         braft::Task task;
         task.data = &data;
         task.done = NEW_APPLYCLOSURE(&cond, -1);
-        // node 0 is witness;
-        nodes[1]->apply(task);
+        follower->apply(task);
     }
     cond.wait();
 
@@ -1821,6 +1825,7 @@ TEST_P(NodeTest, MultiSnapshot) {
         options.max_snapshot_cnt = max_snapshot_cnt;
         braft::Node node("unittest", peer);
         ASSERT_EQ(0, node.init(options));
+        auto* storage = node._impl->_snapshot_executor->snapshot_storage();
         bthread::CountdownEvent cond(10);
         // wait node elect to leader
         while (!node.is_leader()) {
@@ -1848,7 +1853,7 @@ TEST_P(NodeTest, MultiSnapshot) {
             int64_t snapshot_index = static_cast<MockFSM*>(options.fsm)->snapshot_index;
             ASSERT_GT(snapshot_index, 0);
             if (snapshot_indexes.size()) {
-                ASSERT_GT(snapshot_index, snapshot_indexes.back())
+                ASSERT_GT(snapshot_index, snapshot_indexes.back());
             }
             snapshot_indexes.push_back(snapshot_index);
             // trigger snapshot to clear virtual logs
@@ -1865,9 +1870,11 @@ TEST_P(NodeTest, MultiSnapshot) {
             }
             // confirm the expired snapshot index has same snapshot meta with the first snapshot
             for (auto expired : expired_snapshot_indexes) {
-                auto reader = node._impl->_snapshot_executor->op_snapshot_storage->open_earliest_snapshot_include_index(expired);
+                auto* reader = storage->open_earliest_snapshot_include_index(expired);
+                ASSERT_TRUE(reader != NULL);
                 braft::SnapshotMeta meta;
                 ASSERT_EQ(0, reader->load_meta(&meta));
+                ASSERT_EQ(0, storage->close(reader));
                 ASSERT_EQ(meta.last_included_index(), snapshot_indexes.front());
             }
             --snapshot_trigger_times;
@@ -1875,9 +1882,11 @@ TEST_P(NodeTest, MultiSnapshot) {
         // confirm the maintained snapshot_index with log entry and related snapshot meta
         for (auto snapshot_index : snapshot_indexes) {
             ASSERT_GE(snapshot_index+1, node._impl->_log_manager->first_log_index());
-            auto reader = node._impl->_snapshot_executor->op_snapshot_storage->open_earliest_snapshot_include_index(snapshot_index);
+            auto* reader = storage->open_earliest_snapshot_include_index(snapshot_index);
+            ASSERT_TRUE(reader != NULL);
             braft::SnapshotMeta meta;
             ASSERT_EQ(0, reader->load_meta(&meta));
+            ASSERT_EQ(0, storage->close(reader));
             ASSERT_EQ(meta.last_included_index(), snapshot_index);
         }
         // shutdown
@@ -1895,6 +1904,76 @@ TEST_P(NodeTest, MultiSnapshot) {
     // stop
     server.Stop(200);
     server.Join();
+}
+
+TEST_P(NodeTest, MultiSnapshotThenInstallSnapshot) {
+    const int max_snapshot_cnt = 3;
+    std::vector<braft::PeerId> peers;
+    for (int i = 0; i < 3; ++i) {
+        peers.push_back(braft::PeerId(butil::EndPoint(butil::my_ip(), 5010 + i), 0));
+    }
+    Cluster cluster("unittest", peers);
+    auto start = [&](const butil::EndPoint& addr) {
+        return cluster.start(addr, false, 0, NULL, false, max_snapshot_cnt);
+    };
+    for (const auto& peer : peers) {
+        ASSERT_EQ(0, start(peer.addr));
+    }
+    cluster.wait_leader();
+    braft::Node* leader = cluster.leader();
+    ASSERT_TRUE(leader != NULL);
+    std::vector<braft::Node*> followers;
+    cluster.followers(&followers);
+    ASSERT_EQ(2u, followers.size());
+    const braft::PeerId peer = followers[0]->node_id().peer_id;
+
+    auto apply = [&](int round) {
+        bthread::CountdownEvent done(1);
+        butil::IOBuf data;
+        data.append(butil::string_printf("round %d", round));
+        braft::Task task;
+        task.data = &data;
+        task.done = NEW_APPLYCLOSURE(&done, 0);
+        leader->apply(task);
+        done.wait();
+    };
+    auto snapshot = [](braft::Node* node) {
+        bthread::CountdownEvent done(1);
+        node->snapshot(NEW_SNAPSHOTCLOSURE(&done, 0));
+        done.wait();
+    };
+
+    // Fill the follower's snapshot history, then compact past its last log.
+    for (int i = 0; i < max_snapshot_cnt; ++i) {
+        apply(i);
+        ASSERT_TRUE(cluster.ensure_same(10));
+        snapshot(followers[0]);
+    }
+    ASSERT_EQ(0, cluster.stop(peer.addr));
+    for (int i = 0; i <= max_snapshot_cnt; ++i) {
+        apply(max_snapshot_cnt + i);
+        snapshot(leader);
+    }
+    braft::NodeStatus status;
+    leader->get_status(&status);
+    // Catching up this extra entry also waits for InstallSnapshot to finish.
+    apply(2 * max_snapshot_cnt + 1);
+    ASSERT_EQ(0, start(peer.addr));
+    ASSERT_TRUE(cluster.ensure_same(10));
+    braft::Node* follower = cluster.find_node(peer);
+    ASSERT_TRUE(follower != NULL);
+    auto* storage = follower->_impl->_snapshot_executor->snapshot_storage();
+    auto* reader = storage->open_earliest_snapshot_include_index(1);
+    ASSERT_TRUE(reader != NULL);
+    braft::SnapshotMeta meta;
+    ASSERT_EQ(0, reader->load_meta(&meta));
+    ASSERT_EQ(0, storage->close(reader));
+    EXPECT_EQ(status.last_index, meta.last_included_index());
+
+    // Restart from disk. Replaying a stale snapshot would truncate logs backwards.
+    ASSERT_EQ(0, cluster.stop(peer.addr));
+    ASSERT_EQ(0, start(peer.addr));
+    ASSERT_TRUE(cluster.ensure_same(10));
 }
 
 TEST_P(NodeTest, LeaderShouldNotChange) {

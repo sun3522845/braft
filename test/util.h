@@ -246,7 +246,8 @@ public:
 
     int start(const butil::EndPoint& listen_addr, bool empty_peers = false,
               int snapshot_interval_s = 30,
-              braft::Closure* leader_start_closure = NULL, bool witness = false) {
+              braft::Closure* leader_start_closure = NULL, bool witness = false,
+              int max_snapshot_cnt = 1) {
         if (_server_map[listen_addr] == NULL) {
             brpc::Server* server = new brpc::Server();
             if (braft::add_service(server, listen_addr) != 0 
@@ -263,6 +264,7 @@ public:
         options.election_timeout_ms = _election_timeout_ms;
         options.max_clock_drift_ms = _max_clock_drift_ms;
         options.snapshot_interval_s = snapshot_interval_s;
+        options.max_snapshot_cnt = max_snapshot_cnt;
         if (!empty_peers) {
             options.initial_conf = braft::Configuration(_peers);
         }

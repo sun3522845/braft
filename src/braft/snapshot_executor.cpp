@@ -271,6 +271,11 @@ void SnapshotExecutor::on_snapshot_load_done(const butil::Status& st) {
               << _loading_snapshot_meta.ShortDebugString();
     LOG(INFO) << ss.str();
     lck.unlock();
+    if (m && st.ok()) {
+        // InstallSnapshot may advance the log past older local snapshots.
+        _snapshot_storage->expire_snapshot_before_log_index(
+                _log_manager->first_log_index());
+    }
     if (_node) {
         // FIXME: race with set_peer, not sure if this is fine
         _node->update_configuration_after_installing_snapshot();

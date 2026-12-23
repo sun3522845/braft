@@ -264,9 +264,26 @@ TEST_F(SnapshotTest, writer_reader_with_multi_snapshot) {
                 ASSERT_TRUE(reader != NULL);
                 ASSERT_EQ(0, reader->load_meta(&load_meta));
                 ASSERT_EQ(load_meta.last_included_index(), earliest_inex);
+                ASSERT_EQ(0, storage->close(reader));
             }
         }
     }
+    // A snapshot exactly one entry before the log is still usable.
+    const int64_t boundary = last_include_indexes[last_include_indexes.size() - 2];
+    storage->expire_snapshot_before_log_index(boundary + 1);
+    reader = storage->open_earliest_snapshot_include_index(1);
+    ASSERT_TRUE(reader != NULL);
+    ASSERT_EQ(0, reader->load_meta(&meta));
+    EXPECT_EQ(boundary, meta.last_included_index());
+    ASSERT_EQ(0, storage->close(reader));
+
+    storage->expire_snapshot_before_log_index(last_include_indexes.back() + 1);
+    reader = storage->open_earliest_snapshot_include_index(1);
+    ASSERT_TRUE(reader != NULL);
+    ASSERT_EQ(0, reader->load_meta(&meta));
+    EXPECT_EQ(last_include_indexes.back(), meta.last_included_index());
+    ASSERT_EQ(0, storage->close(reader));
+    delete storage;
     FOR_EACH_FILE_SYSTEM_ADAPTOR_END;
 }
 
