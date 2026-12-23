@@ -143,7 +143,7 @@ public:
     virtual ~MockSnapshotStorage() {}
 
     // Initialize
-    virtual int init() { return 0; }
+    virtual int init(int max_snapshot_cnt) { return 0; }
 
     // create new snapshot writer
     virtual SnapshotWriter* create() {
@@ -159,6 +159,10 @@ public:
     virtual SnapshotReader* open() { 
         MockSnapshotReader* reader = new MockSnapshotReader(_path);
         return reader; 
+    }
+
+    virtual SnapshotReader* open_earliest_snapshot_include_index(int64_t index) {
+        return open();
     }
 
     // close snapshot reader

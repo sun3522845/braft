@@ -321,7 +321,7 @@ public:
     }
 
     // Initialize
-    virtual int init() = 0;
+    virtual int init(const int max_snapshot_cnt = 1) = 0;
 
     // create new snapshot writer
     virtual SnapshotWriter* create() = 0;
@@ -331,6 +331,16 @@ public:
 
     // get lastest snapshot reader
     virtual SnapshotReader* open() = 0;
+
+    // get the earliest snapshot reader which includes the given index
+    virtual SnapshotReader* open_earliest_snapshot_include_index(
+            const int64_t last_include_index) = 0;
+
+    // Drop retained snapshots that can no longer be followed by the log.
+    // Storage implementations keeping only the latest snapshot need no cleanup.
+    virtual void expire_snapshot_before_log_index(int64_t first_log_index) {
+        (void)first_log_index;
+    }
 
     // close snapshot reader
     virtual int close(SnapshotReader* reader) = 0;
